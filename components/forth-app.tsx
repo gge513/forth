@@ -178,6 +178,11 @@ export function ForthApp({
   const saveTimerRef = useRef<number | null>(null);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const pendingSaveCountRef = useRef(0);
+  // True while conflict recovery is replacing the cloud baseline. No save may
+  // start in this window: a save enqueued against the old revision could
+  // otherwise run after the refs move to the fresh revision and commit the
+  // discarded snapshot cleanly over the teammate's work.
+  const conflictRecoveryRef = useRef(false);
   const transitionBusyRef = useRef(false);
   latestStateRef.current = state;
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -194,6 +199,7 @@ export function ForthApp({
     snapshot: WorkspaceState,
   ): Promise<boolean> => {
     if (mode !== "cloud" || !activeWorkspaceId) return true;
+    if (conflictRecoveryRef.current) return false;
 
     pendingSaveCountRef.current += 1;
     setSyncState("syncing");
@@ -414,6 +420,7 @@ export function ForthApp({
 
   useEffect(() => {
     if (mode !== "cloud" || !cloudUser || !activeWorkspaceId || !cloudReadyRef.current) return;
+    if (conflictRecoveryRef.current) return;
     if (remoteStateRef.current === state) {
       remoteStateRef.current = null;
       return;
@@ -688,7 +695,16 @@ export function ForthApp({
     )) return;
 
     setSyncState("syncing");
+    conflictRecoveryRef.current = true;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     try {
+      // Drain queued saves before the refs move to the fresh revision. Stale
+      // saves fail against the old revision here; refreshing the refs first
+      // would let them commit cleanly and overwrite the teammate's work.
+      await saveChainRef.current.catch(() => undefined);
       const latest = await loadWorkspaceState(activeWorkspaceId);
       if (!latest) throw new Error("The latest cloud workspace could not be read.");
       remoteStateRef.current = latest.state;
@@ -705,6 +721,8 @@ export function ForthApp({
         "Forth could not load the latest cloud version. Your visible edits remain in this tab; try again before leaving.",
       );
       setSyncState("conflict");
+    } finally {
+      conflictRecoveryRef.current = false;
     }
   }
 
